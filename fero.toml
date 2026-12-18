@@ -1,0 +1,9 @@
+[package]
+name = "jobserver"
+version = "0.1.0"
+description = "GNU Make and Cargo compatible cross-process jobserver client and server"
+license = "MIT"
+repository = "https://github.com/fero-crates/jobserver"
+authors = ["Fero Contributors"]
+categories = ["concurrency", "development-tools", "os"]
+keywords = ["jobserver", "make", "parallel", "concurrency"]
