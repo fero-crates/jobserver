@@ -260,11 +260,11 @@ fn parse_makeflags(flags: &str) -> Option<(String, Option<usize>)> {
             }
         }
         if let Some(v) = tok.strip_prefix("--jobserver-auth=") {
-            if v.len() > 0 {
+            if !v.is_empty() {
                 auth = Some(v.to_string());
             }
         } else if let Some(v) = tok.strip_prefix("--jobserver-fds=") {
-            if v.len() > 0 && auth.is_none() {
+            if !v.is_empty() && auth.is_none() {
                 auth = Some(v.to_string());
             }
         } else if tok == "-j" {
@@ -503,7 +503,7 @@ pub fn limit() -> usize {
 /// `CARGO_MAKEFLAGS` and `MAKEFLAGS`.
 pub fn configure_command(cmd: &mut std::process::Command) {
     let p = pool_ref();
-    if p.makeflags.len() > 0 {
+    if !p.makeflags.is_empty() {
         cmd.env("CARGO_MAKEFLAGS", p.makeflags.as_str());
         cmd.env("MAKEFLAGS", p.makeflags.as_str());
     }
