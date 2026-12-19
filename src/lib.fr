@@ -222,6 +222,7 @@ fn os_close_owned(p: &mut Pool) {
 }
 
 static INIT_LOCK: Mutex<()> = Mutex::new(());
+#[cfg(target_os = "windows")]
 static SEQ: AtomicUsize = AtomicUsize::new(1);
 static mut POOL: Option<Pool> = None;
 static READY: AtomicUsize = AtomicUsize::new(0);
@@ -394,7 +395,7 @@ fn attach_makeflags(flags: &str) -> Option<Pool> {
     });
     // GNU Make 4.4+ named FIFO: --jobserver-auth=fifo:/path/to/fifo
     if let Some(path) = auth.strip_prefix("fifo:") {
-        if path.len() == 0 {
+        if path.is_empty() {
             return None;
         }
         let mut cpath: Vec<u8> = Vec::with_capacity(path.len() + 1);
