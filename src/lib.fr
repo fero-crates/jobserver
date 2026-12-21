@@ -1,3 +1,4 @@
+#![deny(missing_docs)]
 //! Global cross-process jobserver (standard GNU Make / Cargo protocol).
 //!
 //! A single `-j N` budget governs BOTH concurrent child `fero` processes
@@ -9,18 +10,17 @@
 //! via `CARGO_MAKEFLAGS` / `MAKEFLAGS` / `MFLAGS` using `--jobserver-auth=...`
 //! (and legacy `--jobserver-fds=...`):
 //! - Windows: named kernel semaphore (`--jobserver-auth=<name>`).
-//! - Unix (Linux / macOS): inherited pipe (`--jobserver-auth=<rfd>,<wfd>`) or
-//!   GNU Make 4.4+ named FIFO (`--jobserver-auth=fifo:<path>`).
+//! - Unix (Linux / macOS): inherited pipe (`--jobserver-auth=<rfd>,<wfd>`) or GNU Make 4.4+ named
+//!   FIFO (`--jobserver-auth=fifo:<path>`).
 //!
 //! Token accounting follows the GNU Make / Cargo implicit-token rule:
-//! - Every running process/thread owns 1 implicit token and can always make
-//!   progress with 0 tokens from the pool.
+//! - Every running process/thread owns 1 implicit token and can always make progress with 0 tokens
+//!   from the pool.
 //! - A pool with limit `N` starts with `N - 1` tokens.
-//! - Acquiring extra tokens is strictly non-blocking (`try_acquire`), so
-//!   arbitrary nesting (`fero test` -> `compile-crate` -> `buildscript` ->
-//!   `par_for`) can never deadlock.
-//! - Held tokens are wrapped in RAII `Tokens` guards so early returns and
-//!   panics always return tokens to the pool.
+//! - Acquiring extra tokens is strictly non-blocking (`try_acquire`), so arbitrary nesting (`fero
+//!   test` -> `compile-crate` -> `buildscript` -> `par_for`) can never deadlock.
+//! - Held tokens are wrapped in RAII `Tokens` guards so early returns and panics always return
+//!   tokens to the pool.
 
 use std::sync::{
     Mutex,
@@ -228,10 +228,7 @@ static mut POOL: Option<Pool> = None;
 static READY: AtomicUsize = AtomicUsize::new(0);
 
 fn default_limit() -> usize {
-    match std::thread::available_parallelism() {
-        Ok(n) => clamp_limit(n.get()),
-        Err(_) => 1,
-    }
+    std::thread::available_parallelism().map_or(1, |n| clamp_limit(n.get()))
 }
 
 fn clamp_limit(n: usize) -> usize {
@@ -278,10 +275,7 @@ fn parse_makeflags(flags: &str) -> Option<(String, Option<usize>)> {
             }
         }
     }
-    match auth {
-        Some(a) => Some((a, jobs)),
-        None => None,
-    }
+    auth.map(|a| (a, jobs))
 }
 
 fn format_makeflags(limit: usize, auth: &str) -> String {
@@ -517,10 +511,12 @@ pub struct Tokens {
 }
 
 impl Tokens {
+    /// Creates an empty token guard holding zero tokens.
     pub fn empty() -> Tokens {
         Tokens { count: 0 }
     }
 
+    /// Returns the number of tokens currently held by this guard.
     pub fn count(&self) -> usize {
         self.count
     }
