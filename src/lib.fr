@@ -19,8 +19,31 @@
 //! - A pool with limit `N` starts with `N - 1` tokens.
 //! - Acquiring extra tokens is strictly non-blocking (`try_acquire`), so arbitrary nesting (`fero
 //!   test` -> `compile-crate` -> `buildscript` -> `par_for`) can never deadlock.
-//! - Held tokens are wrapped in RAII `Tokens` guards so early returns and panics always return
+//! - Held tokens are wrapped in RAII [`Tokens`] guards so early returns and panics always return
 //!   tokens to the pool.
+//!
+//! # Quick Start
+//!
+//! ```
+//! use jobserver::Jobserver;
+//!
+//! // Initialize a local/cross-process pool with up to 4 concurrent jobs
+//! // (1 implicit token for the current thread + 3 extra tokens in the pool).
+//! Jobserver::init(Some(4));
+//! assert_eq!(Jobserver::limit(), 4);
+//!
+//! // Acquire extra worker tokens without blocking; dropping returns them.
+//! let mut tokens = Jobserver::acquire_up_to(2);
+//! assert_eq!(tokens.count(), 2);
+//! let worker_token = tokens.split_one().unwrap();
+//! assert_eq!(worker_token.count(), 1);
+//! drop(worker_token);
+//! drop(tokens);
+//!
+//! // Propagate the jobserver handle to a child process via MAKEFLAGS.
+//! let mut cmd = std::process::Command::new("echo");
+//! Jobserver::configure_command(&mut cmd);
+//! ```
 
 use std::sync::{
     Mutex,
@@ -462,46 +485,87 @@ fn ensure_init() {
     READY.store(1, Ordering::Release);
 }
 
-/// Initializes (or replaces) the process's jobserver.
+/// Process-wide GNU Make / Cargo compatible jobserver interface.
 ///
-/// When `explicit_jobs` is `Some(n)` (user passed `-j n`), creates a new pool
-/// of size `n` rather than inheriting a parent jobserver. When `None`,
-/// attaches to `CARGO_MAKEFLAGS` / `MAKEFLAGS` / `MFLAGS` if present, else
-/// creates a pool sized to `available_parallelism()`.
-pub fn init(explicit_jobs: Option<usize>) {
-    match explicit_jobs {
-        Some(n) => {
-            let _g = INIT_LOCK.lock().unwrap();
-            unsafe {
-                if let Some(mut old) = POOL.take() {
-                    old.close_owned();
+/// Use [`Jobserver::init`] to initialize or attach to a parent jobserver,
+/// [`Jobserver::acquire_up_to`] / [`Jobserver::try_acquire`] to borrow extra
+/// concurrency tokens, and [`Jobserver::configure_command`] to propagate the
+/// active jobserver to child processes.
+pub struct Jobserver;
+
+impl Jobserver {
+    /// Initializes (or replaces) the process's jobserver.
+    ///
+    /// When `explicit_jobs` is `Some(n)` (user passed `-j n`), creates a new
+    /// pool of size `n` rather than inheriting a parent jobserver. When
+    /// `None`, attaches to `CARGO_MAKEFLAGS` / `MAKEFLAGS` / `MFLAGS` if
+    /// present, else creates a pool sized to `available_parallelism()`.
+    pub fn init(explicit_jobs: Option<usize>) {
+        match explicit_jobs {
+            Some(n) => {
+                let _g = INIT_LOCK.lock().unwrap();
+                unsafe {
+                    if let Some(mut old) = POOL.take() {
+                        old.close_owned();
+                    }
+                    POOL = Some(create_pool(n));
                 }
-                POOL = Some(create_pool(n));
+                READY.store(1, Ordering::Release);
             }
-            READY.store(1, Ordering::Release);
+            None => ensure_init(),
         }
-        None => ensure_init(),
+    }
+
+    /// Returns the global concurrency budget `-j` (always `>= 1`).
+    pub fn limit() -> usize {
+        pool_ref().limit
+    }
+
+    /// Passes the active standard jobserver handle to a child command via
+    /// `CARGO_MAKEFLAGS` and `MAKEFLAGS`.
+    pub fn configure_command(cmd: &mut std::process::Command) {
+        let p = pool_ref();
+        if !p.makeflags.is_empty() {
+            cmd.env("CARGO_MAKEFLAGS", p.makeflags.as_str());
+            cmd.env("MAKEFLAGS", p.makeflags.as_str());
+        }
+    }
+
+    /// Non-blocking acquisition of up to `want` extra tokens from the pool.
+    pub fn acquire_up_to(want: usize) -> Tokens {
+        let p = pool_ref();
+        if want == 0 || p.limit <= 1 {
+            return Tokens { count: 0 };
+        }
+        let cap = if want < p.limit - 1 {
+            want
+        } else {
+            p.limit - 1
+        };
+        let mut got = 0usize;
+        while got < cap {
+            if !p.try_acquire_one() {
+                break;
+            }
+            got += 1;
+        }
+        Tokens { count: got }
+    }
+
+    /// Non-blocking acquisition of a single extra token from the pool.
+    pub fn try_acquire() -> Option<Tokens> {
+        let p = pool_ref();
+        if p.try_acquire_one() {
+            Some(Tokens { count: 1 })
+        } else {
+            None
+        }
     }
 }
 
 fn pool_ref() -> &'static Pool {
     ensure_init();
     unsafe { POOL.as_ref().unwrap() }
-}
-
-/// Global concurrency budget `-j` (always >= 1).
-pub fn limit() -> usize {
-    pool_ref().limit
-}
-
-/// Passes the active standard jobserver handle to a child command via
-/// `CARGO_MAKEFLAGS` and `MAKEFLAGS`.
-pub fn configure_command(cmd: &mut std::process::Command) {
-    let p = pool_ref();
-    if !p.makeflags.is_empty() {
-        cmd.env("CARGO_MAKEFLAGS", p.makeflags.as_str());
-        cmd.env("MAKEFLAGS", p.makeflags.as_str());
-    }
 }
 
 /// RAII guard for tokens acquired from the global jobserver.
@@ -538,37 +602,6 @@ impl Drop for Tokens {
             self.count = 0;
             pool_ref().release_n(n);
         }
-    }
-}
-
-/// Non-blocking acquisition of up to `want` extra tokens from the pool.
-pub fn acquire_up_to(want: usize) -> Tokens {
-    let p = pool_ref();
-    if want == 0 || p.limit <= 1 {
-        return Tokens { count: 0 };
-    }
-    let cap = if want < p.limit - 1 {
-        want
-    } else {
-        p.limit - 1
-    };
-    let mut got = 0usize;
-    while got < cap {
-        if !p.try_acquire_one() {
-            break;
-        }
-        got += 1;
-    }
-    Tokens { count: got }
-}
-
-/// Non-blocking acquisition of a single extra token from the pool.
-pub fn try_acquire() -> Option<Tokens> {
-    let p = pool_ref();
-    if p.try_acquire_one() {
-        Some(Tokens { count: 1 })
-    } else {
-        None
     }
 }
 
