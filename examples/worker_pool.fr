@@ -1,0 +1,50 @@
+use std::{
+    process::Command,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    thread,
+    time::Duration,
+};
+
+use jobserver::Jobserver;
+
+fn main() {
+    // Budget up to 4 concurrent jobs across threads and child processes
+    // (1 implicit token for the main thread + 3 extra tokens in the pool).
+    Jobserver::init(Some(4));
+    println!("Jobserver initialized with limit = {}", Jobserver::limit());
+
+    let completed = Arc::new(AtomicUsize::new(0));
+    let mut batch = Jobserver::acquire_up_to(3);
+    println!("Acquired {} extra worker tokens", batch.count());
+
+    let mut handles = Vec::new();
+    let mut worker_id = 1usize;
+    while let Some(token) = batch.split_one() {
+        let done = completed.clone();
+        let id = worker_id;
+        worker_id += 1;
+        handles.push(thread::spawn(move || {
+            let _token = token;
+            println!("worker {} running with acquired token", id);
+            thread::sleep(Duration::from_millis(30));
+            done.fetch_add(1, Ordering::SeqCst);
+        }));
+    }
+
+    // Main thread does work using its implicit token.
+    println!("main thread running with implicit token");
+    completed.fetch_add(1, Ordering::SeqCst);
+
+    for h in handles {
+        h.join().unwrap();
+    }
+    println!("Completed {} concurrent jobs", completed.load(Ordering::SeqCst));
+
+    // Propagate MAKEFLAGS / CARGO_MAKEFLAGS to child processes.
+    let mut cmd = Command::new("make");
+    Jobserver::configure_command(&mut cmd);
+    println!("Configured child Command with jobserver environment");
+}

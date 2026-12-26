@@ -37,8 +37,15 @@ jobs:
         if: runner.os != 'Windows'
         run: fero fmt --check
 
+      - name: Check all targets
+        run: fero check --all-targets -D warnings
+
+      - name: Check wasm32 target
+        if: runner.os != 'Windows'
+        run: fero check --target js-wasm32 -D warnings
+
       - name: Test
-        run: fero test --check -D warnings
+        run: fero test
 
       - name: Check documentation
         run: fero doc --no-deps -D warnings

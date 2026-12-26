@@ -1,33 +1,32 @@
 #![deny(missing_docs)]
-//! Global cross-process jobserver (standard GNU Make / Cargo protocol).
+//! GNU Make and Cargo compatible cross-process jobserver client and server.
 //!
-//! A single `-j N` budget governs BOTH concurrent child `fero` processes
-//! (`compile-crate`, parallel `fero test`, multi-target `fero build`, build
-//! scripts, proc-macro builds) AND intra-process worker threads (`par_for`,
-//! `lower_all`, body typechecking, parsing, Mach-O signing).
+//! A single concurrency budget (`-j N`) can govern both concurrent child
+//! processes and intra-process worker threads across a build or task tree.
 //!
 //! Interoperates with standard `make`, `cargo`, `rustc`, and `jobserver-rs`
 //! via `CARGO_MAKEFLAGS` / `MAKEFLAGS` / `MFLAGS` using `--jobserver-auth=...`
 //! (and legacy `--jobserver-fds=...`):
 //! - Windows: named kernel semaphore (`--jobserver-auth=<name>`).
-//! - Unix (Linux / macOS): inherited pipe (`--jobserver-auth=<rfd>,<wfd>`) or GNU Make 4.4+ named
-//!   FIFO (`--jobserver-auth=fifo:<path>`).
+//! - Unix (Linux / macOS / Android): inherited pipe (`--jobserver-auth=<rfd>,<wfd>`) or GNU Make
+//!   4.4+ named FIFO (`--jobserver-auth=fifo:<path>`).
+//! - `js-wasm32`: in-process atomic token pool.
 //!
 //! Token accounting follows the GNU Make / Cargo implicit-token rule:
-//! - Every running process/thread owns 1 implicit token and can always make progress with 0 tokens
-//!   from the pool.
+//! - Every running process or thread owns 1 implicit token and can always make progress with 0
+//!   tokens from the pool.
 //! - A pool with limit `N` starts with `N - 1` tokens.
-//! - Acquiring extra tokens is strictly non-blocking (`try_acquire`), so arbitrary nesting (`fero
-//!   test` -> `compile-crate` -> `buildscript` -> `par_for`) can never deadlock.
+//! - Acquiring extra tokens is strictly non-blocking (`try_acquire` / `acquire_up_to`), so
+//!   arbitrary process/thread nesting cannot deadlock.
 //! - Held tokens are wrapped in RAII [`Tokens`] guards so early returns and panics always return
-//!   tokens to the pool.
+//!   tokens to the exact pool they were acquired from.
 //!
 //! # Quick Start
 //!
 //! ```
 //! use jobserver::Jobserver;
 //!
-//! // Initialize a local/cross-process pool with up to 4 concurrent jobs
+//! // Initialize a cross-process pool with up to 4 concurrent jobs
 //! // (1 implicit token for the current thread + 3 extra tokens in the pool).
 //! Jobserver::init(Some(4));
 //! assert_eq!(Jobserver::limit(), 4);
@@ -45,9 +44,12 @@
 //! Jobserver::configure_command(&mut cmd);
 //! ```
 
-use std::sync::{
-    Mutex,
-    atomic::{AtomicUsize, Ordering},
+use std::{
+    fmt,
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 const ENV_VARS: [&str; 3] = ["CARGO_MAKEFLAGS", "MAKEFLAGS", "MFLAGS"];
@@ -56,59 +58,403 @@ const ENV_VARS: [&str; 3] = ["CARGO_MAKEFLAGS", "MAKEFLAGS", "MFLAGS"];
 const MAX_LIMIT: usize = 4096;
 
 #[cfg(target_os = "windows")]
-extern "C" {
-    fn CreateSemaphoreW(attr: *const u8, initial: i32, max: i32, name: *const u16) -> usize;
-    fn OpenSemaphoreW(access: u32, inherit: i32, name: *const u16) -> usize;
-    fn WaitForSingleObject(h: usize, ms: u32) -> u32;
-    fn ReleaseSemaphore(h: usize, count: i32, prev: *mut i32) -> i32;
-    fn CloseHandle(h: usize) -> i32;
+mod platform {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::{Pool, clamp_limit, default_limit, format_makeflags, parse_makeflags};
+
+    extern "C" {
+        fn CreateSemaphoreW(attr: *const u8, initial: i32, max: i32, name: *const u16) -> usize;
+        fn OpenSemaphoreW(access: u32, inherit: i32, name: *const u16) -> usize;
+        fn WaitForSingleObject(h: usize, ms: u32) -> u32;
+        fn ReleaseSemaphore(h: usize, count: i32, prev: *mut i32) -> i32;
+        fn CloseHandle(h: usize) -> i32;
+    }
+
+    const SEMAPHORE_ACCESS: u32 = 0x0010_0002; // SYNCHRONIZE | SEMAPHORE_MODIFY_STATE
+    const WAIT_OBJECT_0: u32 = 0;
+
+    static SEQ: AtomicUsize = AtomicUsize::new(1);
+
+    pub(super) struct OsHandle {
+        handle: usize,
+        owned: bool,
+    }
+
+    impl OsHandle {
+        pub(super) fn none() -> OsHandle {
+            OsHandle {
+                handle: 0,
+                owned: false,
+            }
+        }
+
+        pub(super) fn try_acquire(&self) -> Option<bool> {
+            if self.handle == 0 {
+                return None;
+            }
+            Some(unsafe { WaitForSingleObject(self.handle, 0) } == WAIT_OBJECT_0)
+        }
+
+        pub(super) fn release_n(&self, n: usize) -> bool {
+            if self.handle == 0 {
+                return false;
+            }
+            unsafe {
+                let _ = ReleaseSemaphore(self.handle, n as i32, std::ptr::null_mut());
+            }
+            true
+        }
+
+        pub(super) fn close(&mut self) {
+            if self.owned && self.handle != 0 {
+                unsafe {
+                    let _ = CloseHandle(self.handle);
+                }
+                self.handle = 0;
+                self.owned = false;
+            }
+        }
+    }
+
+    pub(super) fn to_wide_nul(s: &str) -> Vec<u16> {
+        let mut w: Vec<u16> = s.encode_utf16().collect();
+        w.push(0);
+        w
+    }
+
+    pub(super) fn create_pool(limit: usize) -> Pool {
+        let limit = clamp_limit(limit);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let name = format!("__fero_js_{}_{}", std::process::id(), seq);
+        let wide = to_wide_nul(name.as_str());
+        let init_cnt = (limit - 1) as i32;
+        let max_cnt = limit as i32;
+        let h = unsafe { CreateSemaphoreW(std::ptr::null(), init_cnt, max_cnt, wide.as_ptr()) };
+        if h == 0 {
+            return Pool::local_only(limit);
+        }
+        Pool {
+            limit,
+            makeflags: format_makeflags(limit, name.as_str()),
+            os: OsHandle {
+                handle: h,
+                owned: true,
+            },
+            local_tokens: AtomicUsize::new(0),
+        }
+    }
+
+    pub(super) fn attach_makeflags(flags: &str) -> Option<Pool> {
+        let (auth, jobs_hint) = parse_makeflags(flags)?;
+        let limit = clamp_limit(jobs_hint.unwrap_or_else(default_limit));
+        let wide = to_wide_nul(auth.as_str());
+        let h = unsafe { OpenSemaphoreW(SEMAPHORE_ACCESS, 0, wide.as_ptr()) };
+        if h == 0 {
+            return None;
+        }
+        Some(Pool {
+            limit,
+            makeflags: format_makeflags(limit, auth.as_str()),
+            os: OsHandle {
+                handle: h,
+                owned: true,
+            },
+            local_tokens: AtomicUsize::new(0),
+        })
+    }
 }
 
-#[cfg(not(target_os = "windows"))]
-extern "C" {
-    #[link_name = "pipe"]
-    fn c_pipe(fds: *mut i32) -> i32;
-    #[link_name = "open"]
-    fn c_open(path: *const u8, flags: i32, ...) -> i32;
-    #[link_name = "fcntl"]
-    fn c_fcntl(fd: i32, cmd: i32, ...) -> i32;
-    #[link_name = "read"]
-    fn c_read(fd: i32, buf: *mut u8, n: usize) -> isize;
-    #[link_name = "write"]
-    fn c_write(fd: i32, buf: *const u8, n: usize) -> isize;
-    #[link_name = "close"]
-    fn c_close(fd: i32) -> i32;
+#[cfg(all(not(target_os = "windows"), not(target_os = "js")))]
+mod platform {
+    use std::{io::ErrorKind, sync::atomic::AtomicUsize};
+
+    use super::{Pool, clamp_limit, default_limit, format_makeflags, parse_makeflags};
+
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    struct PollFd {
+        fd: i32,
+        events: i16,
+        revents: i16,
+    }
+
+    extern "C" {
+        #[link_name = "pipe"]
+        fn c_pipe(fds: *mut i32) -> i32;
+        #[link_name = "open"]
+        fn c_open(path: *const u8, flags: i32, ...) -> i32;
+        #[link_name = "fcntl"]
+        fn c_fcntl(fd: i32, cmd: i32, ...) -> i32;
+        #[link_name = "poll"]
+        fn c_poll(fds: *mut PollFd, nfds: usize, timeout: i32) -> i32;
+        #[link_name = "read"]
+        fn c_read(fd: i32, buf: *mut u8, n: usize) -> isize;
+        #[link_name = "write"]
+        fn c_write(fd: i32, buf: *const u8, n: usize) -> isize;
+        #[link_name = "close"]
+        fn c_close(fd: i32) -> i32;
+    }
+
+    const POLLIN: i16 = 0x0001;
+    const F_GETFL: i32 = 3;
+    const F_SETFL: i32 = 4;
+    const O_RDWR: i32 = 2;
+
+    #[cfg(target_os = "macos")]
+    const O_NONBLOCK: i32 = 0x0004;
+    #[cfg(not(target_os = "macos"))]
+    const O_NONBLOCK: i32 = 0x0800;
+
+    #[cfg(target_os = "macos")]
+    const O_CLOEXEC: i32 = 0x0100_0000;
+    #[cfg(not(target_os = "macos"))]
+    const O_CLOEXEC: i32 = 0x0008_0000;
+
+    pub(super) struct OsHandle {
+        rfd: i32,
+        wfd: i32,
+        owned: bool,
+        nonblocking: bool,
+    }
+
+    impl OsHandle {
+        pub(super) fn none() -> OsHandle {
+            OsHandle {
+                rfd: -1,
+                wfd: -1,
+                owned: false,
+                nonblocking: false,
+            }
+        }
+
+        pub(super) fn try_acquire(&self) -> Option<bool> {
+            if self.rfd < 0 {
+                return None;
+            }
+            // For inherited parent pipes, never mutate O_NONBLOCK on the shared
+            // open file description; check readiness with poll(0) instead.
+            if !self.nonblocking {
+                let mut pfd = PollFd {
+                    fd: self.rfd,
+                    events: POLLIN,
+                    revents: 0,
+                };
+                loop {
+                    let pr = unsafe { c_poll(&mut pfd as *mut PollFd, 1, 0) };
+                    if pr < 0 {
+                        if std::io::Error::last_os_error().kind() == ErrorKind::Interrupted {
+                            continue;
+                        }
+                        return Some(false);
+                    }
+                    if pr == 0 || (pfd.revents & POLLIN) == 0 {
+                        return Some(false);
+                    }
+                    break;
+                }
+            }
+            let mut b: u8 = 0;
+            loop {
+                let r = unsafe { c_read(self.rfd, &mut b as *mut u8, 1) };
+                if r == 1 {
+                    return Some(true);
+                }
+                if r < 0 && std::io::Error::last_os_error().kind() == ErrorKind::Interrupted {
+                    continue;
+                }
+                return Some(false);
+            }
+        }
+
+        pub(super) fn release_n(&self, n: usize) -> bool {
+            if self.wfd < 0 {
+                return false;
+            }
+            let buf = [b'+'; 64];
+            let mut left = n;
+            let mut would_block_retries: usize = 0;
+            while left > 0 {
+                let k = if left < 64 { left } else { 64 };
+                let r = unsafe { c_write(self.wfd, buf.as_ptr(), k) };
+                if r > 0 {
+                    left -= r as usize;
+                    would_block_retries = 0;
+                } else if r < 0 {
+                    let kind = std::io::Error::last_os_error().kind();
+                    if kind == ErrorKind::Interrupted {
+                        continue;
+                    }
+                    if kind == ErrorKind::WouldBlock && would_block_retries < 1024 {
+                        would_block_retries += 1;
+                        std::thread::yield_now();
+                        continue;
+                    }
+                    break;
+                } else {
+                    break;
+                }
+            }
+            true
+        }
+
+        pub(super) fn close(&mut self) {
+            if !self.owned {
+                return;
+            }
+            let same = self.rfd == self.wfd;
+            if self.rfd >= 0 {
+                unsafe {
+                    let _ = c_close(self.rfd);
+                }
+                self.rfd = -1;
+            }
+            if !same && self.wfd >= 0 {
+                unsafe {
+                    let _ = c_close(self.wfd);
+                }
+                self.wfd = -1;
+            }
+            self.owned = false;
+        }
+    }
+
+    fn set_nonblock(fd: i32) -> bool {
+        let fl = unsafe { c_fcntl(fd, F_GETFL) };
+        if fl < 0 {
+            return false;
+        }
+        if (fl & O_NONBLOCK) != 0 {
+            return true;
+        }
+        unsafe { c_fcntl(fd, F_SETFL, fl | O_NONBLOCK) >= 0 }
+    }
+
+    pub(super) fn create_pool(limit: usize) -> Pool {
+        let limit = clamp_limit(limit);
+        let mut fds: [i32; 2] = [-1, -1];
+        if unsafe { c_pipe(fds.as_mut_ptr()) } != 0 {
+            return Pool::local_only(limit);
+        }
+        let rfd = fds[0];
+        let wfd = fds[1];
+        // Pipe FDs are intentionally inheritable so child processes receive them
+        // via `--jobserver-auth=<rfd>,<wfd>`. Because we own this fresh pipe's
+        // open file description, setting O_NONBLOCK on `rfd` affects only this pool.
+        if !set_nonblock(rfd) {
+            unsafe {
+                let _ = c_close(rfd);
+                let _ = c_close(wfd);
+            }
+            return Pool::local_only(limit);
+        }
+        let auth = format!("{},{}", rfd, wfd);
+        let pool = Pool {
+            limit,
+            makeflags: format_makeflags(limit, auth.as_str()),
+            os: OsHandle {
+                rfd,
+                wfd,
+                owned: true,
+                nonblocking: true,
+            },
+            local_tokens: AtomicUsize::new(0),
+        };
+        pool.release_n(limit - 1);
+        pool
+    }
+
+    pub(super) fn attach_makeflags(flags: &str) -> Option<Pool> {
+        let (auth, jobs_hint) = parse_makeflags(flags)?;
+        let limit = clamp_limit(jobs_hint.unwrap_or_else(default_limit));
+        // GNU Make 4.4+ named FIFO: --jobserver-auth=fifo:/path/to/fifo
+        if let Some(path) = auth.strip_prefix("fifo:") {
+            if path.is_empty() {
+                return None;
+            }
+            let mut cpath: Vec<u8> = Vec::with_capacity(path.len() + 1);
+            cpath.extend_from_slice(path.as_bytes());
+            cpath.push(0);
+            let fd = unsafe { c_open(cpath.as_ptr(), O_RDWR | O_NONBLOCK | O_CLOEXEC) };
+            if fd < 0 {
+                return None;
+            }
+            return Some(Pool {
+                limit,
+                makeflags: format_makeflags(limit, auth.as_str()),
+                os: OsHandle {
+                    rfd: fd,
+                    wfd: fd,
+                    owned: true,
+                    nonblocking: true,
+                },
+                local_tokens: AtomicUsize::new(0),
+            });
+        }
+        // Standard pipe: --jobserver-auth=R,W
+        let comma = auth.find(',')?;
+        let rfd: i32 = auth[..comma].parse().ok()?;
+        let wfd: i32 = auth[comma + 1..].parse().ok()?;
+        if rfd < 0 || wfd < 0 {
+            return None;
+        }
+        if unsafe { c_fcntl(rfd, F_GETFL) } < 0 || unsafe { c_fcntl(wfd, F_GETFL) } < 0 {
+            return None;
+        }
+        Some(Pool {
+            limit,
+            makeflags: format_makeflags(limit, auth.as_str()),
+            os: OsHandle {
+                rfd,
+                wfd,
+                owned: false,
+                nonblocking: false,
+            },
+            local_tokens: AtomicUsize::new(0),
+        })
+    }
 }
 
-#[cfg(target_os = "windows")]
-const SEMAPHORE_ACCESS: u32 = 0x0010_0002; // SYNCHRONIZE | SEMAPHORE_MODIFY_STATE
-#[cfg(target_os = "windows")]
-const WAIT_OBJECT_0: u32 = 0;
+#[cfg(target_os = "js")]
+mod platform {
+    use super::{Pool, clamp_limit};
 
-#[cfg(not(target_os = "windows"))]
-const F_GETFL: i32 = 3;
-#[cfg(not(target_os = "windows"))]
-const F_SETFL: i32 = 4;
-#[cfg(not(target_os = "windows"))]
-const O_RDWR: i32 = 2;
-#[cfg(target_os = "macos")]
-const O_NONBLOCK: i32 = 4;
-#[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-const O_NONBLOCK: i32 = 0x800;
+    pub(super) struct OsHandle;
+
+    impl OsHandle {
+        pub(super) fn none() -> OsHandle {
+            OsHandle
+        }
+
+        pub(super) fn try_acquire(&self) -> Option<bool> {
+            None
+        }
+
+        pub(super) fn release_n(&self, _n: usize) -> bool {
+            false
+        }
+
+        pub(super) fn close(&mut self) {}
+    }
+
+    pub(super) fn create_pool(limit: usize) -> Pool {
+        Pool::local_only(clamp_limit(limit))
+    }
+
+    pub(super) fn attach_makeflags(_flags: &str) -> Option<Pool> {
+        None
+    }
+}
 
 struct Pool {
     /// Total concurrency budget (`>= 1`).
     limit: usize,
     /// Standard flags value for `CARGO_MAKEFLAGS` / `MAKEFLAGS`.
     makeflags: String,
-    /// Whether this process owns the OS handle/fds and should close them if replaced.
-    owned: bool,
-    /// Windows kernel semaphore handle (0 if fallback local mode).
-    win_handle: usize,
-    /// Unix pipe/FIFO file descriptors (-1 if fallback local mode).
-    unix_rfd: i32,
-    unix_wfd: i32,
-    /// Fallback in-process token count when OS handle creation fails.
+    /// Platform-specific OS handle (pipe/FIFO on Unix, semaphore on Windows,
+    /// zero-sized on `js-wasm32`).
+    os: platform::OsHandle,
+    /// Fallback in-process token count when OS handles are unavailable.
     local_tokens: AtomicUsize,
 }
 
@@ -117,10 +463,7 @@ impl Pool {
         Pool {
             limit,
             makeflags: String::new(),
-            owned: false,
-            win_handle: 0,
-            unix_rfd: -1,
-            unix_wfd: -1,
+            os: platform::OsHandle::none(),
             local_tokens: AtomicUsize::new(if limit > 0 { limit - 1 } else { 0 }),
         }
     }
@@ -129,7 +472,7 @@ impl Pool {
         if self.limit <= 1 {
             return false;
         }
-        if let Some(ok) = os_try_acquire(self) {
+        if let Some(ok) = self.os.try_acquire() {
             return ok;
         }
         loop {
@@ -151,104 +494,20 @@ impl Pool {
         if n == 0 || self.limit <= 1 {
             return;
         }
-        if os_release_n(self, n) {
+        if self.os.release_n(n) {
             return;
         }
         self.local_tokens.fetch_add(n, Ordering::Release);
     }
+}
 
-    fn close_owned(&mut self) {
-        if !self.owned {
-            return;
-        }
-        os_close_owned(self);
-        self.owned = false;
+impl Drop for Pool {
+    fn drop(&mut self) {
+        self.os.close();
     }
 }
 
-#[cfg(target_os = "windows")]
-fn os_try_acquire(p: &Pool) -> Option<bool> {
-    if p.win_handle == 0 {
-        return None;
-    }
-    Some(unsafe { WaitForSingleObject(p.win_handle, 0) } == WAIT_OBJECT_0)
-}
-
-#[cfg(not(target_os = "windows"))]
-fn os_try_acquire(p: &Pool) -> Option<bool> {
-    if p.unix_rfd < 0 {
-        return None;
-    }
-    let mut b: u8 = 0;
-    Some(unsafe { c_read(p.unix_rfd, &mut b as *mut u8, 1) } == 1)
-}
-
-#[cfg(target_os = "windows")]
-fn os_release_n(p: &Pool, n: usize) -> bool {
-    if p.win_handle == 0 {
-        return false;
-    }
-    unsafe {
-        let _ = ReleaseSemaphore(p.win_handle, n as i32, std::ptr::null_mut());
-    }
-    true
-}
-
-#[cfg(not(target_os = "windows"))]
-fn os_release_n(p: &Pool, n: usize) -> bool {
-    if p.unix_wfd < 0 {
-        return false;
-    }
-    let buf = [b'+'; 64];
-    let mut left = n;
-    let mut retries = 0;
-    while left > 0 {
-        let k = if left < 64 { left } else { 64 };
-        let r = unsafe { c_write(p.unix_wfd, buf.as_ptr(), k) };
-        if r > 0 {
-            left -= r as usize;
-            retries = 0;
-        } else if retries < 8 {
-            retries += 1;
-        } else {
-            break;
-        }
-    }
-    true
-}
-
-#[cfg(target_os = "windows")]
-fn os_close_owned(p: &mut Pool) {
-    if p.win_handle != 0 {
-        unsafe {
-            let _ = CloseHandle(p.win_handle);
-        }
-        p.win_handle = 0;
-    }
-}
-
-#[cfg(not(target_os = "windows"))]
-fn os_close_owned(p: &mut Pool) {
-    let same = p.unix_rfd == p.unix_wfd;
-    if p.unix_rfd >= 0 {
-        unsafe {
-            let _ = c_close(p.unix_rfd);
-        }
-        p.unix_rfd = -1;
-    }
-    if !same && p.unix_wfd >= 0 {
-        unsafe {
-            let _ = c_close(p.unix_wfd);
-        }
-        p.unix_wfd = -1;
-    }
-}
-
-static INIT_LOCK: Mutex<()> = Mutex::new(());
-#[cfg(target_os = "windows")]
-static SEQ: AtomicUsize = AtomicUsize::new(1);
-static mut POOL: Option<Pool> = None;
-static READY: AtomicUsize = AtomicUsize::new(0);
+static POOL: RwLock<Option<Arc<Pool>>> = RwLock::new(None);
 
 fn default_limit() -> usize {
     std::thread::available_parallelism().map_or(1, |n| clamp_limit(n.get()))
@@ -266,6 +525,7 @@ fn clamp_limit(n: usize) -> usize {
 
 /// Parses standard `MAKEFLAGS` / `CARGO_MAKEFLAGS` for `--jobserver-auth=...`
 /// (or legacy `--jobserver-fds=...`) and an optional `-jN` / `-j N` limit hint.
+#[cfg(any(not(target_os = "js"), test))]
 fn parse_makeflags(flags: &str) -> Option<(String, Option<usize>)> {
     let mut auth: Option<String> = None;
     let mut jobs: Option<usize> = None;
@@ -301,165 +561,15 @@ fn parse_makeflags(flags: &str) -> Option<(String, Option<usize>)> {
     auth.map(|a| (a, jobs))
 }
 
+#[cfg(not(target_os = "js"))]
 fn format_makeflags(limit: usize, auth: &str) -> String {
     format!("-j{} --jobserver-auth={}", limit, auth)
-}
-
-#[cfg(target_os = "windows")]
-fn to_wide_nul(s: &str) -> Vec<u16> {
-    let mut w: Vec<u16> = Vec::with_capacity(s.len() + 1);
-    for b in s.bytes() {
-        w.push(b as u16);
-    }
-    w.push(0);
-    w
-}
-
-#[cfg(target_os = "windows")]
-fn create_pool(limit: usize) -> Pool {
-    let limit = clamp_limit(limit);
-    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let name = format!("__fero_js_{}_{}", std::process::id(), seq);
-    let wide = to_wide_nul(name.as_str());
-    let init_cnt = (limit - 1) as i32;
-    let max_cnt = limit as i32;
-    let h = unsafe { CreateSemaphoreW(std::ptr::null(), init_cnt, max_cnt, wide.as_ptr()) };
-    if h == 0 {
-        return Pool::local_only(limit);
-    }
-    Pool {
-        limit,
-        makeflags: format_makeflags(limit, name.as_str()),
-        owned: true,
-        win_handle: h,
-        unix_rfd: -1,
-        unix_wfd: -1,
-        local_tokens: AtomicUsize::new(0),
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn attach_makeflags(flags: &str) -> Option<Pool> {
-    let (auth, jobs_hint) = parse_makeflags(flags)?;
-    let limit = clamp_limit(match jobs_hint {
-        Some(n) => n,
-        None => default_limit(),
-    });
-    let wide = to_wide_nul(auth.as_str());
-    let h = unsafe { OpenSemaphoreW(SEMAPHORE_ACCESS, 0, wide.as_ptr()) };
-    if h == 0 {
-        return None;
-    }
-    Some(Pool {
-        limit,
-        makeflags: format_makeflags(limit, auth.as_str()),
-        owned: true,
-        win_handle: h,
-        unix_rfd: -1,
-        unix_wfd: -1,
-        local_tokens: AtomicUsize::new(0),
-    })
-}
-
-#[cfg(not(target_os = "windows"))]
-fn set_nonblock(fd: i32) -> bool {
-    let fl = unsafe { c_fcntl(fd, F_GETFL) };
-    if fl < 0 {
-        return false;
-    }
-    if (fl & O_NONBLOCK) != 0 {
-        return true;
-    }
-    unsafe { c_fcntl(fd, F_SETFL, fl | O_NONBLOCK) >= 0 }
-}
-
-#[cfg(not(target_os = "windows"))]
-fn create_pool(limit: usize) -> Pool {
-    let limit = clamp_limit(limit);
-    let mut fds: [i32; 2] = [-1, -1];
-    if unsafe { c_pipe(fds.as_mut_ptr()) } != 0 {
-        return Pool::local_only(limit);
-    }
-    let rfd = fds[0];
-    let wfd = fds[1];
-    if !set_nonblock(rfd) {
-        unsafe {
-            let _ = c_close(rfd);
-            let _ = c_close(wfd);
-        }
-        return Pool::local_only(limit);
-    }
-    let auth = format!("{},{}", rfd, wfd);
-    let pool = Pool {
-        limit,
-        makeflags: format_makeflags(limit, auth.as_str()),
-        owned: true,
-        win_handle: 0,
-        unix_rfd: rfd,
-        unix_wfd: wfd,
-        local_tokens: AtomicUsize::new(0),
-    };
-    pool.release_n(limit - 1);
-    pool
-}
-
-#[cfg(not(target_os = "windows"))]
-fn attach_makeflags(flags: &str) -> Option<Pool> {
-    let (auth, jobs_hint) = parse_makeflags(flags)?;
-    let limit = clamp_limit(match jobs_hint {
-        Some(n) => n,
-        None => default_limit(),
-    });
-    // GNU Make 4.4+ named FIFO: --jobserver-auth=fifo:/path/to/fifo
-    if let Some(path) = auth.strip_prefix("fifo:") {
-        if path.is_empty() {
-            return None;
-        }
-        let mut cpath: Vec<u8> = Vec::with_capacity(path.len() + 1);
-        cpath.extend_from_slice(path.as_bytes());
-        cpath.push(0);
-        let fd = unsafe { c_open(cpath.as_ptr(), O_RDWR | O_NONBLOCK) };
-        if fd < 0 {
-            return None;
-        }
-        return Some(Pool {
-            limit,
-            makeflags: format_makeflags(limit, auth.as_str()),
-            owned: true,
-            win_handle: 0,
-            unix_rfd: fd,
-            unix_wfd: fd,
-            local_tokens: AtomicUsize::new(0),
-        });
-    }
-    // Standard pipe: --jobserver-auth=R,W
-    let comma = auth.find(',')?;
-    let rfd: i32 = auth[..comma].parse().ok()?;
-    let wfd: i32 = auth[comma + 1..].parse().ok()?;
-    if rfd < 0 || wfd < 0 {
-        return None;
-    }
-    if unsafe { c_fcntl(rfd, F_GETFL) } < 0 || unsafe { c_fcntl(wfd, F_GETFL) } < 0 {
-        return None;
-    }
-    if !set_nonblock(rfd) {
-        return None;
-    }
-    Some(Pool {
-        limit,
-        makeflags: format_makeflags(limit, auth.as_str()),
-        owned: false,
-        win_handle: 0,
-        unix_rfd: rfd,
-        unix_wfd: wfd,
-        local_tokens: AtomicUsize::new(0),
-    })
 }
 
 fn attach_from_env() -> Option<Pool> {
     for name in ENV_VARS.iter() {
         if let Ok(v) = std::env::var(*name) {
-            if let Some(p) = attach_makeflags(v.as_str()) {
+            if let Some(p) = platform::attach_makeflags(v.as_str()) {
                 return Some(p);
             }
         }
@@ -467,22 +577,21 @@ fn attach_from_env() -> Option<Pool> {
     None
 }
 
-fn ensure_init() {
-    if READY.load(Ordering::Acquire) != 0 {
-        return;
+fn get_pool() -> Arc<Pool> {
+    {
+        let guard = POOL.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(p) = &*guard {
+            return p.clone();
+        }
     }
-    let _g = INIT_LOCK.lock().unwrap();
-    if READY.load(Ordering::Relaxed) != 0 {
-        return;
+    let mut guard = POOL.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(p) = &*guard {
+        return p.clone();
     }
-    let pool = match attach_from_env() {
-        Some(p) => p,
-        None => create_pool(default_limit()),
-    };
-    unsafe {
-        POOL = Some(pool);
-    }
-    READY.store(1, Ordering::Release);
+    let pool =
+        Arc::new(attach_from_env().unwrap_or_else(|| platform::create_pool(default_limit())));
+    *guard = Some(pool.clone());
+    pool
 }
 
 /// Process-wide GNU Make / Cargo compatible jobserver interface.
@@ -497,34 +606,66 @@ impl Jobserver {
     /// Initializes (or replaces) the process's jobserver.
     ///
     /// When `explicit_jobs` is `Some(n)` (user passed `-j n`), creates a new
-    /// pool of size `n` rather than inheriting a parent jobserver. When
-    /// `None`, attaches to `CARGO_MAKEFLAGS` / `MAKEFLAGS` / `MFLAGS` if
+    /// pool of size `n` rather than inheriting a parent jobserver. Any
+    /// [`Tokens`] guards acquired from a previous pool keep that pool alive
+    /// until dropped and release their tokens back into the old pool without
+    /// affecting the new one.
+    ///
+    /// When `None`, attaches to `CARGO_MAKEFLAGS` / `MAKEFLAGS` / `MFLAGS` if
     /// present, else creates a pool sized to `available_parallelism()`.
+    ///
+    /// # Examples
+    ///
+    /// ```fero,no_run
+    /// use jobserver::Jobserver;
+    ///
+    /// Jobserver::init(Some(4));
+    /// assert_eq!(Jobserver::limit(), 4);
+    /// ```
     pub fn init(explicit_jobs: Option<usize>) {
         match explicit_jobs {
             Some(n) => {
-                let _g = INIT_LOCK.lock().unwrap();
-                unsafe {
-                    if let Some(mut old) = POOL.take() {
-                        old.close_owned();
-                    }
-                    POOL = Some(create_pool(n));
-                }
-                READY.store(1, Ordering::Release);
+                let next = Arc::new(platform::create_pool(n));
+                let old = {
+                    let mut guard = POOL.write().unwrap_or_else(|e| e.into_inner());
+                    guard.replace(next)
+                };
+                drop(old);
             }
-            None => ensure_init(),
+            None => {
+                let _ = get_pool();
+            }
         }
     }
 
     /// Returns the global concurrency budget `-j` (always `>= 1`).
+    ///
+    /// # Examples
+    ///
+    /// ```fero,no_run
+    /// use jobserver::Jobserver;
+    ///
+    /// Jobserver::init(Some(3));
+    /// assert_eq!(Jobserver::limit(), 3);
+    /// ```
     pub fn limit() -> usize {
-        pool_ref().limit
+        get_pool().limit
     }
 
     /// Passes the active standard jobserver handle to a child command via
     /// `CARGO_MAKEFLAGS` and `MAKEFLAGS`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use jobserver::Jobserver;
+    ///
+    /// Jobserver::init(Some(4));
+    /// let mut cmd = std::process::Command::new("make");
+    /// Jobserver::configure_command(&mut cmd);
+    /// ```
     pub fn configure_command(cmd: &mut std::process::Command) {
-        let p = pool_ref();
+        let p = get_pool();
         if !p.makeflags.is_empty() {
             cmd.env("CARGO_MAKEFLAGS", p.makeflags.as_str());
             cmd.env("MAKEFLAGS", p.makeflags.as_str());
@@ -532,10 +673,21 @@ impl Jobserver {
     }
 
     /// Non-blocking acquisition of up to `want` extra tokens from the pool.
+    ///
+    /// # Examples
+    ///
+    /// ```fero,no_run
+    /// use jobserver::Jobserver;
+    ///
+    /// Jobserver::init(Some(4));
+    /// let tokens = Jobserver::acquire_up_to(2);
+    /// assert_eq!(tokens.count(), 2);
+    /// drop(tokens);
+    /// ```
     pub fn acquire_up_to(want: usize) -> Tokens {
-        let p = pool_ref();
+        let p = get_pool();
         if want == 0 || p.limit <= 1 {
-            return Tokens { count: 0 };
+            return Tokens::empty();
         }
         let cap = if want < p.limit - 1 {
             want
@@ -549,35 +701,76 @@ impl Jobserver {
             }
             got += 1;
         }
-        Tokens { count: got }
+        if got == 0 {
+            Tokens::empty()
+        } else {
+            Tokens {
+                pool: Some(p),
+                count: got,
+            }
+        }
     }
 
     /// Non-blocking acquisition of a single extra token from the pool.
+    ///
+    /// # Examples
+    ///
+    /// ```fero,no_run
+    /// use jobserver::Jobserver;
+    ///
+    /// Jobserver::init(Some(2));
+    /// let first = Jobserver::try_acquire();
+    /// assert!(first.is_some());
+    /// assert!(Jobserver::try_acquire().is_none());
+    /// drop(first);
+    /// assert!(Jobserver::try_acquire().is_some());
+    /// ```
     pub fn try_acquire() -> Option<Tokens> {
-        let p = pool_ref();
+        let p = get_pool();
         if p.try_acquire_one() {
-            Some(Tokens { count: 1 })
+            Some(Tokens {
+                pool: Some(p),
+                count: 1,
+            })
         } else {
             None
         }
     }
 }
 
-fn pool_ref() -> &'static Pool {
-    ensure_init();
-    unsafe { POOL.as_ref().unwrap() }
+/// RAII guard for tokens acquired from a jobserver pool.
+///
+/// Dropping a `Tokens` guard returns all held tokens to the pool they were
+/// acquired from.
+pub struct Tokens {
+    pool: Option<Arc<Pool>>,
+    count: usize,
 }
 
-/// RAII guard for tokens acquired from the global jobserver.
-/// Dropping it returns all held tokens to the pool.
-pub struct Tokens {
-    count: usize,
+impl fmt::Debug for Tokens {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.debug_struct("Tokens")
+            .field("count", &self.count)
+            .finish()
+    }
 }
 
 impl Tokens {
     /// Creates an empty token guard holding zero tokens.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use jobserver::Tokens;
+    ///
+    /// let t = Tokens::empty();
+    /// assert_eq!(t.count(), 0);
+    /// ```
     pub fn empty() -> Tokens {
-        Tokens { count: 0 }
+        Tokens {
+            pool: None,
+            count: 0,
+        }
     }
 
     /// Returns the number of tokens currently held by this guard.
@@ -586,12 +779,27 @@ impl Tokens {
     }
 
     /// Splits off a single token into its own guard (for moving to a worker).
+    ///
+    /// # Examples
+    ///
+    /// ```fero,no_run
+    /// use jobserver::Jobserver;
+    ///
+    /// Jobserver::init(Some(4));
+    /// let mut batch = Jobserver::acquire_up_to(2);
+    /// let one = batch.split_one().unwrap();
+    /// assert_eq!(one.count(), 1);
+    /// assert_eq!(batch.count(), 1);
+    /// ```
     pub fn split_one(&mut self) -> Option<Tokens> {
         if self.count == 0 {
             return None;
         }
         self.count -= 1;
-        Some(Tokens { count: 1 })
+        Some(Tokens {
+            pool: self.pool.clone(),
+            count: 1,
+        })
     }
 }
 
@@ -600,7 +808,9 @@ impl Drop for Tokens {
         if self.count > 0 {
             let n = self.count;
             self.count = 0;
-            pool_ref().release_n(n);
+            if let Some(pool) = self.pool.take() {
+                pool.release_n(n);
+            }
         }
     }
 }
@@ -631,12 +841,34 @@ mod tests {
     }
 
     #[test]
+    fn clamp_limit_bounds() {
+        assert_eq!(clamp_limit(0), 1);
+        assert_eq!(clamp_limit(1), 1);
+        assert_eq!(clamp_limit(8), 8);
+        assert_eq!(clamp_limit(MAX_LIMIT + 100), MAX_LIMIT);
+    }
+
+    #[test]
+    fn local_only_pool_acquire_and_release() {
+        let p = Pool::local_only(3);
+        assert_eq!(p.limit, 3);
+        assert!(p.try_acquire_one());
+        assert!(p.try_acquire_one());
+        assert!(!p.try_acquire_one());
+        p.release_n(1);
+        assert!(p.try_acquire_one());
+        assert!(!p.try_acquire_one());
+        p.release_n(2);
+    }
+
+    #[cfg(not(target_os = "js"))]
+    #[test]
     fn pool_acquire_release_and_cross_handle() {
-        let mut a = create_pool(4);
+        let a = platform::create_pool(4);
         assert_eq!(a.limit, 4);
         assert!(a.makeflags.contains("--jobserver-auth="));
         // Attach a second handle via standard MAKEFLAGS parsing.
-        let mut b = attach_makeflags(a.makeflags.as_str()).expect("attach_makeflags failed");
+        let b = platform::attach_makeflags(a.makeflags.as_str()).expect("attach_makeflags failed");
         assert_eq!(b.limit, 4);
         // 3 tokens in pool (4 - 1 implicit).
         assert!(a.try_acquire_one());
@@ -649,15 +881,57 @@ mod tests {
         assert!(a.try_acquire_one());
         assert!(!a.try_acquire_one());
         a.release_n(3);
-        b.close_owned();
-        a.close_owned();
     }
 
     #[test]
     fn pool_limit_one_never_acquires() {
-        let mut a = create_pool(1);
+        let a = platform::create_pool(1);
         assert_eq!(a.limit, 1);
         assert!(!a.try_acquire_one());
-        a.close_owned();
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_to_wide_nul_encodes_utf16() {
+        let w = platform::to_wide_nul("js_日本語");
+        let expected: Vec<u16> = "js_日本語".encode_utf16().chain([0u16]).collect();
+        assert_eq!(w, expected);
+    }
+}
+
+#[cfg(test)]
+mod benches {
+    use std::bench::{Bencher, black_box};
+
+    use super::*;
+
+    #[bench]
+    fn bench_local_pool_acquire_release(b: &mut Bencher) {
+        let pool = Pool::local_only(4);
+        b.iter(|| {
+            let ok = pool.try_acquire_one();
+            if ok {
+                pool.release_n(1);
+            }
+            black_box(ok)
+        });
+    }
+
+    #[bench]
+    fn bench_os_pool_acquire_release(b: &mut Bencher) {
+        let pool = platform::create_pool(4);
+        b.iter(|| {
+            let ok = pool.try_acquire_one();
+            if ok {
+                pool.release_n(1);
+            }
+            black_box(ok)
+        });
+    }
+
+    #[bench]
+    fn bench_parse_makeflags(b: &mut Bencher) {
+        let flags = "-j16 --jobserver-auth=fifo:/tmp/gmfifo_98765 --sync-output";
+        b.iter(|| black_box(parse_makeflags(flags)));
     }
 }
